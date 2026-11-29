@@ -14,16 +14,21 @@
 
 | step | `big` GB/s | `wide` GB/s | `vs copy` | Notes |
 |---|---|---|---|---|
-| 1 | ≈ 1950 | ≈ 1950 | ≈ 0.30 | Limited by bank conflicts (about 31 extra wavefronts per LDS) |
-| 2 | ≈ 2100 | ≈ 2100 | ≈ 0.33 | Same as above: the pipeline gains only about 8%; the transpose itself is the bottleneck |
-| 3 (`<128,4>`, earlier measurement) | ≈ 5600 | ≈ 5600 | ≈ 0.87 | Only swizzle + 4×4 transpose added |
-| 3 (solution `<256,2>`) | ≈ 6190 | ≈ 6095 | ≈ 0.96 / 0.95 | |
-| `copy` (`y.copy_(x)`) | ≈ 6430 | ≈ 6430 | 1 | Practical HBM upper bound |
-| `torch` (`y.copy_(x.t())`) | ≈ 1860–1905 | ≈ 1885–1905 | ≈ 0.29 | |
+| 1 | ≈ 1950 | ≈ 1950 | ≈ 0.29 | Limited by bank conflicts (about 31 extra wavefronts per LDS) |
+| 2 | ≈ 2100 | ≈ 2100 | ≈ 0.31 | Same as above: the pipeline gains only about 8%; the transpose itself is the bottleneck |
+| 3 (`<128,4>`, earlier measurement) | ≈ 5600 | ≈ 5600 | ≈ 0.83 | Only swizzle + 4×4 transpose added |
+| 3 (solution `<256,2>`) | ≈ 6170 | ≈ 6090 | ≈ 0.92 / 0.90 | |
+| `copy` (`torch.mul(x, 1, out=y)`) | ≈ 6740 | ≈ 6740 | 1 | Practical HBM upper bound; `y.copy_(x)` goes through `cudaMemcpyAsync` and reaches only ≈ 6430 inside a CUDA Graph |
+| `torch` (`y.copy_(x.t())`) | ≈ 1860–1905 | ≈ 1885–1905 | ≈ 0.28 | |
 
-- On the same machine, lab 00 step 4 reaches about 5910 GB/s (`vs copy` ≈ 0.92), so TMA leads in bandwidth by only about 5% (about 2% with `--cold`). The lesson states this honestly and describes the gain as "1 issuing thread and 9 warps reach the same bandwidth".
+- On the same machine, lab 00 step 4 reaches about 5910 GB/s (`vs copy` ≈ 0.88), so TMA leads in bandwidth by only about 5% (about 4% with `--cold`: 5760 vs 5520 GB/s). The lesson states this honestly and describes the gain as "1 issuing thread and 9 warps reach the same bandwidth".
 - `perf_target` is `{"baseline": "copy", "ratio": 0.85}`: `copy` and the solution are both HBM-bound, so the ratio is stable. `torch` is not suitable as a gate: in an earlier measurement, step 1/2 reached only ≈ 1030/1060 GB/s and torch jumped between about 1.0 and 1.8 TB/s, while step 3 and copy did not change. Hypothesis (unverified): the GPU was at a lower SM clock that time, and kernels limited by bank conflicts / latency (the torch transpose, step 1/2) slowed down with the SM clock, while HBM-bound kernels were not affected. During this measurement the SM clock was 1965 MHz (the maximum), and all results were stable.
 - Tuning (`big`): `<32,4>` ≈ 5180, `<64,4>` ≈ 5650, `<128,2>` ≈ 5720, `<128,3>` ≈ 5720, `<128,4>` ≈ 5630, `<128,6>` ≈ 5600, `<192,3>` ≈ 5790, `<256,2>` ≈ 6200, `<256,3>` ≈ 5770, `<256,4>` ≈ 5750. More bytes in flight is not faster; the cause was not found.
+- **Experiments on the remaining gap** (`big`, a standalone timing program, CUDA Graph, matching bench: solution 0.0864 ms, copy 0.0796 ms):
+  - Loads only (TMA store removed): `<256,2>` 0.0466 ms, `<256,3>` 0.0393 ms, `<256,4>` 0.0388 ms (already pure-read speed). Stores only (the producer issues no loads): 0.0463 ms, unchanged with `kOutBufs` 2/3/4, about 12% slower than a contiguous write (about 0.041 ms). The full kernel takes about the sum of the read and write parts; with 3–4 stages the reads get faster but the total gets longer (0.093 ms), cause not found.
+  - Stores only, with each 32×32 box written to contiguous 4 KB addresses (wrong results, timing only): 0.0426 ms, about 9% faster than writing to the transposed position. The loss on the write side comes from each box being 32 pieces of 128 bytes, 32 KB apart.
+  - The whole CTA writing 32 rows × 1 KB with one TMA store (unswizzled y map, out as `[32][256]`, two `bar.sync` among the consumer warps): 0.0852 ms, only about 1.5% faster; not adopted.
+  - `st.global.v4` instead of the TMA store: 0.0857 ms. Tile order (row-major, column-major, grouped by 2–32 bands): within ±1%. L2 promotion (NONE/64B/128B/256B): < 0.5% difference.
 - NCU (`big`): step 1/2 shared load bank conflicts ≈ 6.6e7 (LDS ≈ 2.1e6 instructions); step 3 load ≈ 7.3e5, store ≈ 1.0e6 (LDS/STS ≈ 5.2e5 instructions each). A different lane assignment barely changes the counts; the residual counts presumably come from arbitration with TMA accesses, not confirmed.
 
 ## Verification
@@ -38,5 +43,6 @@
 ## Known limitations
 
 - Only FP32, with rows and columns both multiples of 4.
-- The tile order is simple row-major (`t → (t / tiles_c, t % tiles_c)`); DRAM page locality was not studied.
-- Why 2 stages beat 3–4 stages was not found out.
+- The tile order is simple row-major (`t → (t / tiles_c, t % tiles_c)`); column-major and grouped orders made no difference.
+- Why 2 stages beat 3–4 stages was not found out: with 3–4 stages the reads get faster, but reads and writes together get slower.
+- Under the 0.85 gate the solution has about 5–6% margin (down from about 10% before `copy` became an SM kernel).

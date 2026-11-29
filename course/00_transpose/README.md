@@ -4,7 +4,7 @@
 
 ## 1. Goals
 
-Transpose an FP32 matrix: `y[c][r] = x[r][c]`. A transpose does no arithmetic, so its speed depends entirely on **how data moves between the levels of the memory hierarchy**. This lab builds four versions of the same transpose and raises it from 15% of nominal HBM bandwidth to about 74% (about 90% of the speed of a contiguous copy). When you finish, you should be able to:
+Transpose an FP32 matrix: `y[c][r] = x[r][c]`. A transpose does no arithmetic, so its speed depends entirely on **how data moves between the levels of the memory hierarchy**. This lab builds four versions of the same transpose and raises it from 15% of nominal HBM bandwidth to about 74% (about 88% of the speed of a contiguous copy). When you finish, you should be able to:
 
 - map thread coordinates to array indices, and decide whether a warp's memory access is coalesced;
 - use shared memory to change the access order, and count bank conflicts;
@@ -26,7 +26,7 @@ x: [rows, cols]   address of x[r][c] = x + (r * cols + c)
 y: [cols, rows]   address of y[c][r] = y + (c * rows + r)
 ```
 
-A transpose must read `rows*cols*4` bytes and write the same number of bytes. The `big` case is 8192×8192, so reads plus writes total 512 MiB. B200 HBM3e has a nominal bandwidth of 8 TB/s, so the lower bound on time is about 0.067 ms. The simplest `y.copy_(x)` (a contiguous copy, no transpose) measures about 6.5 TB/s, which is a more realistic upper bound.
+A transpose must read `rows*cols*4` bytes and write the same number of bytes. The `big` case is 8192×8192, so reads plus writes total 512 MiB. B200 HBM3e has a nominal bandwidth of 8 TB/s, so the lower bound on time is about 0.067 ms. A contiguous copy (no transpose; the `copy` baseline of `./lab bench`) measures about 6.7 TB/s, which is a more realistic upper bound.
 
 The `GB/s` that `./lab bench` reports is `2 * rows * cols * 4 / time`, and `% peak` is that value as a fraction of 8 TB/s.
 
@@ -91,7 +91,7 @@ All threads in the block must reach this instruction before any continues, and i
 bandwidth = bytes in flight / latency
 ```
 
-HBM access latency is on the order of a few hundred nanoseconds to 1 microsecond. To reach 6.5 TB/s with an estimate of 700 ns, the whole GPU needs about 4.5 MB in flight at once, or about 30 KB per SM on average.
+HBM access latency is on the order of a few hundred nanoseconds to 1 microsecond. To reach 6.7 TB/s with an estimate of 700 ns, the whole GPU needs about 4.7 MB in flight at once, or about 32 KB per SM on average.
 
 At most 2048 threads are resident on one SM. Data in flight = resident threads × loads in flight per thread × bytes per load. The last two factors depend on how you write the code:
 
@@ -210,7 +210,7 @@ Your numbers may differ slightly with GPU clock and load, but the ratios should 
 
 During `./lab profile`, Nsight Compute locks the clocks, so `gpu__time_duration` is somewhat slower than `bench`. Use it only to compare metrics; do not compare it directly with bench times.
 
-Step 4 is already close to the 6.5 TB/s contiguous-copy speed. Most of the remaining gap comes from the block structure that alternates reads and writes: a block issues no new read requests during its write phase. [30_tma_mbarrier](../30_tma_mbarrier/README.md) returns to this problem when it does the transpose with TMA.
+Step 4 already reaches about 88% of the 6.7 TB/s contiguous-copy speed. Most of the remaining gap comes from the block structure that alternates reads and writes: a block issues no new read requests during its write phase. [30_tma_mbarrier](../30_tma_mbarrier/README.md) returns to this problem when it does the transpose with TMA.
 
 ## 8. Self-check questions
 

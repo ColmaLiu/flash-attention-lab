@@ -15,7 +15,7 @@ When you finish, you should be able to:
 - encode a tensor map with `cuTensorMapEncodeTiled`, and explain what the box, out-of-bounds zero fill and swizzle mode each mean;
 - write wrappers for `cp.async.bulk.tensor` load/store and for `mbarrier` init / arrive.expect_tx / try_wait.parity, and draw the phase timeline;
 - explain the generic proxy and the async proxy, and know where `fence.proxy.async` must go and which threads execute it;
-- push the transpose to about 6.2 TB/s, close to the upper bound of about 6.4 TB/s of `y.copy_(x)` (a contiguous copy without transpose) on the same machine, while using only 9 warps per SM, with all loads issued by 1 thread.
+- push the transpose to about 6.2 TB/s, about 91% of a contiguous copy without transpose (about 6.7 TB/s), while using only 9 warps per SM, with all loads issued by 1 thread.
 
 From lab 31 on, [`include/lab/mbarrier.cuh`](../../include/lab/mbarrier.cuh) and [`include/lab/tma.cuh`](../../include/lab/tma.cuh) provide the wrappers you write in this lab. This is the last transpose lab.
 
@@ -37,9 +37,9 @@ The first idea of section 3.1 of the FlashAttention-3 paper is exactly this: **p
 
 ### 3.1 Lower bound and bytes in flight
 
-A transpose reads and writes `rows·cols·4` bytes each. `big` (8192×8192) totals 512 MiB; the lower bound is about 0.067 ms at the nominal 8 TB/s peak, and about 0.083 ms at the ≈6.4 TB/s measured for `y.copy_(x)`.
+A transpose reads and writes `rows·cols·4` bytes each. `big` (8192×8192) totals 512 MiB; the lower bound is about 0.067 ms at the nominal 8 TB/s peak, and about 0.080 ms at the ≈6.7 TB/s measured for a contiguous copy.
 
-Little's law (lab 00 §4.5): to run at 6.4 TB/s with an estimated latency of about 700 ns, the whole GPU needs about 4.5 MB in flight, about 30 KB per SM. With TMA, the number of read bytes in flight is set directly by the number of buffers:
+Little's law (lab 00 §4.5): to run at 6.7 TB/s with an estimated latency of about 700 ns, the whole GPU needs about 4.7 MB in flight, about 32 KB per SM. With TMA, the number of read bytes in flight is set directly by the number of buffers:
 
 ```
 reads in flight per SM ≈ stages per CTA × bytes per stage × CTAs per SM
@@ -377,27 +377,28 @@ Compare `l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_ld.sum` and `smsp__in
 Measured (CUDA Graph). `./lab bench 30` prints two baselines:
 
 - `torch`: PyTorch `y.copy_(x.t())`, a general-purpose transposing copy;
-- `copy`: `y.copy_(x)`, which moves the same number of bytes but reads and writes fully contiguously, without transposing. It is the **practical upper bound** of HBM.
+- `copy`: a contiguous copy `y = x`, which moves the same number of bytes but reads and writes fully contiguously, without transposing. It is the **practical upper bound** of HBM. It is implemented as `torch.mul(x, 1, out=y)`, torch's elementwise kernel running on the SMs; not `y.copy_(x)`, which becomes a `cudaMemcpyAsync` and is about 5% slower inside a CUDA Graph.
 
 The `vs` column is the ratio against the first baseline, `torch`. The main yardstick of this lab is **`vs copy`** (`copy` time / your time, the last column of the table below): a transpose can at best be as fast as a contiguous copy, and the closer the ratio is to 1, the better.
 
 | Version | `big` 8192×8192 GB/s | `wide` 4096×16384 GB/s | % of nominal HBM peak | `vs copy` |
 |---|---|---|---|---|
-| Step 1: single tile | ≈ 1950 | ≈ 1950 | ≈ 24% | ≈ 0.30× |
-| Step 2: ring buffer (scalar, no swizzle) | ≈ 2100 | ≈ 2100 | ≈ 26% | ≈ 0.33× |
-| Step 3: swizzle, `Config<128, 4>` | ≈ 5600 | ≈ 5600 | ≈ 70% | ≈ 0.87× |
-| Step 3: swizzle, `Config<256, 2>` (reference solution) | ≈ 6200 | ≈ 6100 | ≈ 77% | ≈ 0.95× |
-| Reference: lab 00 step 4 | ≈ 5900 | — | ≈ 74% | ≈ 0.92× |
-| Reference: `torch` (`y.copy_(x.t())`) | ≈ 1860–1900 | ≈ 1890–1910 | ≈ 23% | ≈ 0.29× |
-| Reference: `copy` (`y.copy_(x)`, no transpose) | ≈ 6430 | ≈ 6430 | ≈ 80% | 1 |
+| Step 1: single tile | ≈ 1950 | ≈ 1950 | ≈ 24% | ≈ 0.29× |
+| Step 2: ring buffer (scalar, no swizzle) | ≈ 2100 | ≈ 2100 | ≈ 26% | ≈ 0.31× |
+| Step 3: swizzle, `Config<128, 4>` | ≈ 5600 | ≈ 5600 | ≈ 70% | ≈ 0.83× |
+| Step 3: swizzle, `Config<256, 2>` (reference solution) | ≈ 6170 | ≈ 6090 | ≈ 77% | ≈ 0.90–0.92× |
+| Reference: lab 00 step 4 | ≈ 5900 | — | ≈ 74% | ≈ 0.88× |
+| Reference: `torch` (`y.copy_(x.t())`) | ≈ 1860–1900 | ≈ 1890–1910 | ≈ 23% | ≈ 0.28× |
+| Reference: `copy` (contiguous copy, no transpose) | ≈ 6740 | ≈ 6740 | ≈ 84% | 1 |
 
-The reference solution reaches about 95% of a contiguous copy. It is only about 5% faster than lab 00 step 4 (about 2% with `--cold`): a transpose could already use the whole SM for data movement, so the gain from TMA here is not bandwidth but **doing with 1 thread and 9 warps what took lab 00 2048 threads**. In later labs, the threads and registers saved go to Tensor Core compute and softmax. The perf gate of this lab is that step 3 reaches at least 0.85× `vs copy` on both perf cases (`copy` time / your time ≥ 0.85); `vs torch` is usually above 3×, but it is not a good yardstick, for the reasons below.
+The reference solution reaches about 91% of a contiguous copy. It is only about 5% faster than lab 00 step 4 (about 4% with `--cold`): a transpose could already use the whole SM for data movement, so the gain from TMA here is not bandwidth but **doing with 1 thread and 9 warps what took lab 00 2048 threads**. In later labs, the threads and registers saved go to Tensor Core compute and softmax. The perf gate of this lab is that step 3 reaches at least 0.85× `vs copy` on both perf cases (`copy` time / your time ≥ 0.85); `vs torch` is usually above 3×, but it is not a good yardstick, for the reasons below.
 
 **Reading this table**:
 
 - **Steps 1 and 2 are both slow, and differ by less than 10%**: the bottleneck is bank conflicts, not data movement. In `./lab profile`, the shared loads of steps 1 and 2 have about 66 million bank conflicts for about 2.1 million LDS instructions: about 31 extra wavefronts per instruction, exactly a 32-way conflict. The step 2 pipeline overlaps loads with the transpose but gains only about 8%, because the transpose itself is the limit.
 - **Step 3 is suddenly about 3× faster**: about 520 thousand LDS and 520 thousand STS (one per 16 bytes, 1/4 of before), with about 700 thousand (load) and 1 million (store) bank conflicts, fewer than 2 per instruction on average. The remaining conflicts are not caused by the index formula (a different lane assignment barely changes them); they presumably come from arbitration with the TMA reading and writing the same shared memory, which was not confirmed further.
 - **Why `vs torch` is not used as the yardstick**: `torch`'s transpose, like steps 1 and 2, is not limited by HBM. In an earlier, separate measurement, steps 1 and 2 reached only about 1030 and 1060 GB/s (about half of the table above), and `torch` jumped between about 1.0 TB/s and about 1.8 TB/s, while step 3 and `copy` matched the table above. An **unverified hypothesis** is that the GPU was at a lower SM clock at the time: the speed of kernels limited by bank conflicts or latency scales with the SM clock, while HBM-limited kernels (`copy`, step 3) are barely affected. Whatever the cause, `copy` and the reference solution are both set by HBM, so their ratio is stable under such fluctuations.
+- **The remaining ~9% is on the write side** (experiments on the reference solution, see NOTES): with the stores removed, the loads of a 3-stage pipeline already run at pure-read speed; with only the stores, writing is about 9–12% slower than a contiguous write. Each 32×32 output box is 32 pieces of 128 bytes, 32 KB apart in y; storing the same boxes to contiguous 4 KB addresses instead (wrong results, timing only) makes the writes about 9% faster. Having the whole CTA write 32 rows × 1 KB with one TMA store gains only about 1.5% and needs a barrier among the consumer warps, so the reference solution does not use it. Tile order, L2 promotion and more out buffers made no difference.
 - **Tuning** (`big`, swizzled version):
 
 | `Config<Rows, Stages>` | smem / CTA | CTA / SM | GB/s |

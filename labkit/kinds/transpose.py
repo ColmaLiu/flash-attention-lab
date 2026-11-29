@@ -43,10 +43,14 @@ def baselines():
         return (lambda: y.copy_(x.t())), {"y": y}
 
     def contiguous_copy(inputs, options, case):
-        # Not a transpose: y.copy_(x) moves the same bytes with perfectly
-        # sequential reads and writes, i.e. a practical HBM ceiling.
+        # Not a transpose: a contiguous copy moves the same bytes with
+        # perfectly sequential reads and writes, i.e. a practical HBM ceiling.
+        # Not y.copy_(x): for a same-dtype contiguous copy torch calls
+        # cudaMemcpyAsync, which inside a CUDA Graph measured about 5% slower
+        # than an elementwise kernel at 256 MiB and less than half as fast at
+        # 1 GiB. torch.mul(x, 1, out=y) runs torch's elementwise kernel on the SMs.
         x = inputs["x"]
         y = torch.empty_like(x)
-        return (lambda: y.copy_(x)), {"y": y}
+        return (lambda: torch.mul(x, 1, out=y)), {"y": y}
 
     return {"torch": torch_copy, "copy": contiguous_copy}
