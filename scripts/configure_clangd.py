@@ -53,6 +53,23 @@ def clang_cuda_includes(cuda_includes):
     return [*includes, curand]
 
 
+def sm100_intrinsic_flags(cuda_root):
+    """Declare the sm_100 intrinsics (__ffma2_rn, __fadd2_rn, ...) for Clang.
+
+    nvcc reaches crt/sm_100_rt.h through crt/device_functions.h, but Clang's
+    CUDA wrapper header never includes it, so labs 41-43 showed "undeclared
+    identifier" errors in the editor although nvcc compiles them. Force-include
+    it; the macro silences its "internal header" warning.
+    """
+    if not (cuda_root / "include/crt/sm_100_rt.h").is_file():
+        return []
+    return [
+        "-D__CUDA_INCLUDE_COMPILER_INTERNAL_HEADERS__",
+        "-include",
+        "crt/sm_100_rt.h",
+    ]
+
+
 def compilation_commands(root, toolkit, cuda_includes, ffi_include):
     cuda_root = clang_cuda_root(toolkit)
     common = [
@@ -76,6 +93,7 @@ def compilation_commands(root, toolkit, cuda_includes, ffi_include):
         "cuda",
         "--cuda-path=" + str(cuda_root),
         "--cuda-gpu-arch=sm_100a",
+        *sm100_intrinsic_flags(cuda_root),
     ]
     # Include explicit header entries so opening a header first cannot borrow
     # the other language mode.
